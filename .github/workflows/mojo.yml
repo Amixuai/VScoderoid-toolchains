@@ -1,0 +1,22 @@
+name: "Check Mojo (no release)"
+# Mojo's licence limits redistribution, so this only checks that the official package installs on ARM64.
+on:
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: "Install official package and run hello"
+        run: |
+          cat > check.sh <<'EOF'
+          set -e
+          apt-get update -qq
+          apt-get install -y -qq python3-venv gcc libc6-dev ca-certificates >/dev/null
+          python3 -m venv /m
+          /m/bin/pip install mojo
+          export PATH="/m/bin:$PATH"
+          mojo --version
+          printf 'def main():\n    print("ok")\n' > /tmp/h.mojo
+          mojo /tmp/h.mojo
+          EOF
+          docker run --rm -v "$PWD/check.sh:/check.sh:ro" debian:trixie-slim bash /check.sh

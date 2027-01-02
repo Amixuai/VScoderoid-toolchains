@@ -1,0 +1,21 @@
+name: Build ALL
+on:
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: read
+jobs:
+  start:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start every build (each publishes only if its test passes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          failed=""
+          for id in perl zsh assembly awk bash csharp go java nodejs odin php python ada ruby rust cobol common-lisp crystal d dart elixir fish forth fortran haskell julia freebasic kotlin lua nim objective-c ocaml pascal powershell prolog r racket rexx scheme shell swift tcl-tk v vala zig scala agda modula-2 c cpp sqlite postgresql timescaledb mariadb redis valkey memcached mosquitto mongodb duckdb cassandra neo4j clickhouse couchdb pouchdb git gh make cmake ninja meson clang gdb valgrind lldb maven gradle composer npm yarn pnpm codex uv pipx curl wget jq ripgrep tmux vim nano htop shellcheck zip unzip android-sdk pip bazel cargo; do
+            gh workflow run "$id.yml" -R "$GITHUB_REPOSITORY" -f publish=true || failed="$failed $id"
+            sleep 3
+          done
+          echo "Could not start:${failed:- none}"
+          [ -z "$failed" ]

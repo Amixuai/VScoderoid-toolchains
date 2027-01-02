@@ -1,0 +1,138 @@
+name: "Build htop"
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the release after the test passes"
+        type: boolean
+        default: true
+permissions:
+  contents: write
+env:
+  TOOL: htop
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: "2. Precompile: install and configure here, collect the finished files"
+        env:
+          ID: ${{ env.TOOL }}
+        run: |
+          mkdir -p work/src work/out
+          cat > work/Dockerfile <<'DOCKER'
+          FROM debian:trixie-slim
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git procps less locales xz-utils zstd openssh-client bash-completion && rm -rf /var/lib/apt/lists/*
+          DOCKER
+          docker build -q -t phone work
+          cat > work/collect.sh <<'COLLECT'
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+          list() { find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /out -o -path /src -o -path /c.sh -o -path /var/lib/dpkg -o -path /var/lib/apt -o -path /var/cache -o -path /var/log -o -path /etc/ld.so.cache -o -path /root -o -path '/var/lib/postgresql/*' -o -path '/var/lib/mysql/*' -o -path '/var/lib/redis/*' -o -path '/var/lib/valkey/*' -o -path '/etc/passwd*' -o -path '/etc/group*' -o -path '/etc/shadow*' -o -path '/etc/gshadow*' -o -path '/etc/subuid*' -o -path '/etc/subgid*' \) -prune -o -print | sed 's,^/,,' | grep -v '^$' | LC_ALL=C sort; }
+          apt-get update -qq
+
+          list > /tmp/before
+          getent passwd | LC_ALL=C sort > /tmp/u0; getent group | LC_ALL=C sort > /tmp/g0
+          mkdir -p /usr/share/man/man1 /usr/share/man/man7 /usr/share/man/man8
+          want='htop'
+          : > /out/skipped
+          for p in ; do
+            if apt-get install -s $want "$p" >/dev/null 2>&1; then want="$want $p"; else echo "$p" >> /out/skipped; fi
+          done
+          apt-get install -y --no-install-recommends $want
+          apt-cache policy ${want%% *} | awk '/Installed:/{print $2}' > /out/version
+          if [ -d /src/tree ]; then
+            [ ! -f /src/version ] || cp /src/version /out/version
+            d=/opt/vsc-tools/htop/$(sed 's/^.*://' /out/version)
+            mkdir -p /opt/vsc-tools/htop; cp -a /src/tree "$d"; chown -R root:root "$d"
+            for c in ; do p="$d/$c"; [ -e "$p" ] || p=$(find "$d" -type f -name "$(basename $c)" | head -n1); test -n "$p"; chmod +x "$p"; ln -sf "$p" /usr/local/bin/$(basename $c); done
+          fi
+
+          list > /tmp/after
+          LC_ALL=C comm -13 /tmp/before /tmp/after > /tmp/new
+          echo "new files: $(wc -l < /tmp/new)"
+          getent passwd | LC_ALL=C sort | LC_ALL=C comm -13 /tmp/u0 - > /out/users
+          getent group | LC_ALL=C sort | LC_ALL=C comm -13 /tmp/g0 - > /out/groups
+          echo $want > /out/packages
+          tar -cf /out/pkg.tar --numeric-owner --no-recursion --transform 's,^,root/,S' -C / -T /tmp/new
+          COLLECT
+          docker run --rm -v "$PWD/work/out:/out" -v "$PWD/work/src:/src:ro" -v "$PWD/work/collect.sh:/c.sh:ro" phone bash /c.sh
+          sudo chown -R "$(id -u):$(id -g)" work/out
+      - name: "3. Pack as .tar.zst"
+        env:
+          ID: ${{ env.TOOL }}
+        run: |
+          cat > work/meta.py <<'PY'
+          import json, os, re
+          r = lambda n: open("work/out/" + n).read().split("\n")
+          v = re.sub(r"[^0-9A-Za-z.+-]", "-", r("version")[0].split(":")[-1])
+          assert v and v != "-none-", "no version"
+          json.dump(dict(id='htop', name='htop', category='tool', version=v, arch="arm64", os="debian-13", format="tar.zst",
+              packages=r("packages")[0].split(), skipped=[x for x in r("skipped") if x], users=[x for x in r("users") if x], groups=[x for x in r("groups") if x],
+              commands=[], test=['htop --version'],
+              upstream=open("work/upstream").read() if os.path.exists("work/upstream") else None), open("work/meta.json", "w"), indent=2)
+          open("work/VERSION", "w").write(v + "\n")
+          PY
+          python3 work/meta.py
+          mkdir -p dist
+          cp work/meta.json dist/metadata.json
+          cp work/VERSION dist/VERSION
+          tar -rf work/out/pkg.tar --owner=0 --group=0 -C work meta.json
+          zstd -19 -T0 -q work/out/pkg.tar -o "dist/ready-$ID.tar.zst"
+          ls -lh dist
+      - name: "4. Test: unpack, run, remove, unpack again (no network, no apt)"
+        env:
+          ID: ${{ env.TOOL }}
+        run: |
+          set -o pipefail
+          mkdir -p work/t work/w
+          cp "dist/ready-$ID.tar.zst" work/w/pkg.tar.zst
+          cp work/out/users work/out/groups work/t/
+          cat > work/t/c0.sh <<'CHECK'
+          htop --version
+          CHECK
+          cat > work/t/smoke.sh <<'SMOKE'
+          set -e
+          true
+          SMOKE
+          cat > work/t/all.sh <<'ALL'
+          set -e
+          export HOME=/tmp/h DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1; mkdir -p /tmp/h; cd /tmp/h
+          while IFS= read -r l; do grep -q "^${l%%:*}:" /etc/group || echo "$l" >> /etc/group; done < /t/groups
+          while IFS= read -r l; do grep -q "^${l%%:*}:" /etc/passwd || echo "$l" >> /etc/passwd; done < /t/users
+          tar -I zstd -tf /w/pkg.tar.zst > /tmp/list
+          put() { if grep -q '^root/' /tmp/list; then tar -I zstd -xpf /w/pkg.tar.zst -C / --strip-components=1 --skip-old-files --keep-directory-symlink root; fi; ldconfig; }
+          checks() { :
+          bash -e /t/c0.sh
+          }
+          s=$(date +%s%N); put; echo "INSTALL-MS $(( ($(date +%s%N)-s)/1000000 ))"
+          checks
+          bash -e /t/smoke.sh
+          sed -n 's,^root/,/,p' /tmp/list | sed 's,/$,,' | sort -r | while IFS= read -r f; do if [ -d "$f" ] && [ ! -L "$f" ]; then rmdir "$f" 2>/dev/null || true; else rm -f "$f"; fi; done
+          hash -r
+          for c in ; do if command -v $c; then echo "$c still there"; exit 1; fi; done
+          put; checks
+          echo TEST-PASS
+          ALL
+          docker run --rm --network none -v "$PWD/work/w:/w:ro" -v "$PWD/work/t:/t:ro" phone bash /t/all.sh 2>&1 | tee test.log
+      - name: "5. SHA256 and SHA256SUMS"
+        env:
+          ID: ${{ env.TOOL }}
+        run: |
+          cd dist
+          rm -f SHA256 SHA256SUMS
+          sha256sum "ready-$ID.tar.zst" > SHA256SUMS
+          cut -d' ' -f1 SHA256SUMS > SHA256
+          sha256sum -c SHA256SUMS
+          [ "$(stat -c %s "ready-$ID.tar.zst")" -lt 2147483648 ]
+          ls -l
+      - name: "6. Publish release"
+        if: inputs.publish
+        env:
+          ID: ${{ env.TOOL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="ready-$ID"
+          files="dist/ready-$ID.tar.zst dist/SHA256 dist/SHA256SUMS dist/VERSION dist/metadata.json"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then gh release upload "$tag" -R "$GITHUB_REPOSITORY" $files --clobber
+          else gh release create "$tag" -R "$GITHUB_REPOSITORY" $files --target "$GITHUB_SHA" --latest=false --title "$tag $(cat dist/VERSION)" --notes "Precompiled ARM64 files, tested offline on Debian 13"; fi
